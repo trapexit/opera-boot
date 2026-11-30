@@ -405,9 +405,10 @@ RESET `0x08`, status/read/write valid `0x10`/`0x20`/`0x40`, and
 MEDIA_ACCESS `0x80`. Commands write seven bytes to CMDSTAT. Replies are
 collected while STAT_VALID is set; the status buffer holds 16 bytes and
 oversized replies are rejected. The final status byte carries error bit
-`0x10`. Reads register a 2048-byte sink before issuing the command, then
-burst-drain the pending data when READ_VALID appears, without per-byte
-polling. Command waits are bounded to 4,000,000 poll iterations.
+`0x10`. A read succeeds only after valid status and a complete 2048-byte
+burst. The burst can precede, accompany, or follow status; READ_VALID
+announces the full sector without per-byte polling. Both share one
+4,000,000-poll budget.
 
 | Command | Code | Command encoding / reply |
 | --- | --- | --- |

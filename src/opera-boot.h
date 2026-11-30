@@ -72,8 +72,8 @@ void ob_longjmp(ob_jmpbuf env, int val);
 void ob_arm_dabt_net(void);
 void ob_disarm_dabt_net(void);
 
-/* Build + arm the ROM-provided startup VDL (VRAM 0xB0000, MADAM+0x580);
- * full-boot paths only, never during a same-disc runtime re-entry. */
+// Install the ROM's VDL at VRAM +0xB0000 and publish it through MADAM +0x580.
+// Call only when taking over the display or recovering a reset video pipeline.
 void install_startup_vdl(void);
 
 #define XBUS_POLL_STAT_INT_EN   0x01

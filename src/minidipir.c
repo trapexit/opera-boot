@@ -363,6 +363,7 @@ static void wait_vcnt_past(void)
 #define CLIO_SLACK         0x220
 
 static u32 g_saved_adbio;
+static int g_STARTUP_VDL_INSTALLED;
 static u32 g_saved_slack;
 static int g_hw_active;
 
@@ -550,6 +551,7 @@ static void dipir_body(void)
 	u32 os_addr;
   u32 kern_index;
 	int errstat;
+  int has_kernel;
 
 	/* Fresh state each entry (the blob is re-entered on disc change). */
 	g_num_components = 0;
@@ -563,7 +565,8 @@ static void dipir_body(void)
 		return;
 	}
 
-	if (*(volatile u32 *)MAGIC_KERNELADR != FAKEHDR_ADDR) {
+  has_kernel = (*(volatile u32 *)MAGIC_KERNELADR != FAKEHDR_ADDR);
+  if(has_kernel) {
 		/* Runtime re-entry (the OS pokes vector 0 on its own
 		 * schedule).  Same disc still in the drive?  One label
 		 * read answers it; get out without touching the running
@@ -581,15 +584,17 @@ static void dipir_body(void)
 			return;
 	}
 
-	video_on();
-	hw_init();
+  // The no-disc loop leaves the ROM's display alone. A reset can clear the
+  // hardware enables without clearing the resident state.
+  if(has_kernel || !g_STARTUP_VDL_INSTALLED ||
+     ((MADAM_MCTL & (MCTL_VSCTXEN | MCTL_CLUTXEN)) != (MCTL_VSCTXEN | MCTL_CLUTXEN)))
+    {
+      install_startup_vdl();
+      video_on();
+      g_STARTUP_VDL_INSTALLED = 1;
+    }
 
-	/* Arm the ROM's own startup VDL before anything paints: real
-	 * silicon has no pre-seeded VDL, so without this the banner and
-	 * splash are unwatchable there.  Full-boot path only - the
-	 * same-disc re-entry above returned already, and rewriting VRAM
-	 * 0x2B0000 / the VDL head would trample a live OS. */
-	install_startup_vdl();
+  hw_init();
 
 	if (await_drive(&errstat) < 0) {
 		kprint(OPERA_BOOT_LOG_PREFIX "nodisc\r\n");

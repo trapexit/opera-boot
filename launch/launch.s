@@ -104,9 +104,8 @@ cold_boot
 	str	r0, [r1]
 
 	; Zero DRAM 0x0000..0x10000, including resident BSS, stack, and
-	; contract cells, before copying the blob.  VRAM is not zeroed:
-	; the clean-room dipir installs its startup VDL before painting
-	; or loading a splash.
+	; contract cells. The launcher paints the banner separately; the
+	; resident installs the startup VDL before enabling scanout.
 	mov	r0, #0
 	mov	r1, #0
 	mov	r2, #0
@@ -208,16 +207,15 @@ copy_blob
 	mov	sp, r9
 	sub	sp, sp, #16
 
-	; dipir() turns video on (VSCTXEN|CLUTXEN) mid-pass, restoring the
-	; "static screen" - paint the banner first so it shows at once.
+	; Paint before resident DIPIR enables scanout so the first field
+	; sees the finished banner.
 	bl	paint_banner
 
 retry_loop
 	mov	lr, pc				; return point after next insn
 	ldr	pc, =0x200			; dipir vector 0 = b dipir_start
-	; Control returns here only if no kernel was staged.  The banner was
-	; painted once before the first pass; retry paths do not touch VRAM,
-	; so repainting would only introduce visible tearing.
+	; Control returns here only if no kernel was staged. The banner
+	; was painted once; ordinary retries leave the display alone.
 	bl	wait_200ms
 	b	retry_loop
 

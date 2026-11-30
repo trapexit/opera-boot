@@ -96,14 +96,19 @@ Commands are seven bytes written to the command/status FIFO. Replies have a
 error. A sector read consumes all 2048 pending data bytes when data-valid
 appears, without polling between individual bytes.
 
-On a full boot attempt, the ROM enables MADAM video context (`MCTL` bit
-`0x4000`) and then CLUT DMA (`0x2000`), using the safe scanline window
-`10 <= VCNT < 13` with a field boundary between enables. It saves CLIO
-ADBIO and timer slack, programs timer 14 for a 1 ms cadence, sets slack to
-336, and sets ADBIO to `(saved | 0x40) & ~0x04`.
+On the first cold attempt, the resident publishes the startup VDL before
+enabling MADAM video context (`MCTL` bit `0x4000`) and then CLUT DMA
+(`0x2000`). The enables use the safe scanline window `10 <= VCNT < 13`
+with a field boundary between them. No-disc retries keep the existing
+display unless a controller reset cleared the video enables. A runtime
+attempt to boot a different disc can take over the display again.
 
-It installs its own startup VDL at `DRAM_size + 0xB0000`, with framebuffer
-at `DRAM_size + 0xC0000`, and publishes the VDL through MADAM `0x03300580`.
+For full boot attempts the resident saves CLIO ADBIO and timer slack,
+programs timer 14 for a 1 ms cadence, sets slack to 336, and sets ADBIO
+to `(saved | 0x40) & ~0x04`.
+
+The startup VDL is at `DRAM_size + 0xB0000`, with the framebuffer at
+`DRAM_size + 0xC0000`. MADAM `0x03300580` holds the VDL head address.
 The 320×240 framebuffer uses 16-bit pixels in paired-line
 LRFORM order: pixel `(x,y)` is at halfword index
 `(y >> 1) * 640 + x * 2 + (y & 1)`. The exact VDL words are in the

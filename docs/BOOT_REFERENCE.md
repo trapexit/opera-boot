@@ -177,10 +177,12 @@ unsupported. There are no geometry queries or timing-switch operations.
    Disc unique identifiers are not used. The probe uses resident scratch
    storage rather than modifying the label published to the kernel or the
    running title's upper DRAM.
-2. On a full attempt, enable video, initialize timers/ADBIO, and install the
-   startup VDL. Poll device status up to 80 times with 787-line delays
-   (approximately 50 ms). An open door, missing disc, command failure, or
-   exhaustion returns. Once ready, send spin-up if the spinning bit is absent.
+2. When taking over the display, publish the startup VDL before enabling
+   video. Cold-launch retries leave it in place while video remains
+   enabled. Initialize timers/ADBIO and poll device status up to 80 times
+   with 787-line delays (approximately 50 ms). An open door, missing disc,
+   command failure, or exhaustion returns. Once ready, send spin-up if the
+   spinning bit is absent.
 3. Check disc shape: DiscId 0, first track 1, last track at least 1, no
    multisession flag (`0x80`), and track 1 marked digital data (`AddrCntrl & 4`).
    Audio-preemphasis (`1`) and four-channel (`8`) flags are rejected.
@@ -322,7 +324,7 @@ The startup display is fixed at 320x240, 16 bits per pixel, using MADAM's
 LRFORM line-pair interleave. Pixel `(x,y)` has `u16` index
 `(y >> 1) * 640 + x * 2 + (y & 1)` from the framebuffer base.
 
-The 46-word VDL begins at VRAM offset `0xB0000`:
+The 48-word VDL begins at VRAM offset `0xB0000`:
 
 ```text
 word 0:      0x00004410
@@ -331,10 +333,15 @@ word 3:      dram_size + 0xB0098
 words 4..35: grey CLUT entries (i << 24) | (v << 16) | (v << 8) | v
              for i = 0..31, with v = round(i * 255 / 31),
              except i = 30 uses v = 248 (word 34 = 0x1EF8F8F8)
-words 36..45:
-  0xE0010101, 0xC001002C, 0x002180EF, framebuffer, framebuffer,
-  dram_size + 0xB00A8, 0, framebuffer, framebuffer, dram_size + 0xB0000
+words 36, 37: 0xE0010101 (background color), 0xC001002C (display control)
+words 38..42: 0x002182F0, framebuffer, framebuffer,
+              dram_size + 0xB00AC, 0xE0010101
+words 43..47: 0x00000200, framebuffer, framebuffer,
+              dram_size + 0xB0000, 0xE0010101
 ```
+
+The second entry displays 240 bitmap rows. The final entry blanks the
+rest of the field. Both carry an explicit background color command.
 
 Only pointer words are adjusted for DRAM size. Same-disc runtime re-entry
 does not replace the live OS's VDL or write its VRAM.

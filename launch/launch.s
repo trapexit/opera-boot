@@ -25,6 +25,7 @@ SENTINEL	EQU	0xB00710AD
 OVERLAY_SCRATCH_ADDR EQU	0x3C	; safe first DRAM write on cold/warm entry
 MAGIC_DIPIR_RESUME EQU	0x40	; matches opera-boot.h and vectors.s
 CLIO_CSTAT_ADDR	EQU	0x03400028
+CSTAT_PON	EQU	0x01	; full reset, RAM contents may be retained
 CSTAT_CLRDIP	EQU	0x20
 CSTAT_DIPIR_RESET EQU	0x40	; reset reason, not the SOFTRES request bit
 BANNER_LINES	EQU	3150		; ~200ms at ~63.6us/line
@@ -57,6 +58,13 @@ launch_start
 	mov	r1, #0
 	str	r1, [r0]			; disable reset ROM overlay
 
+	; A BIOS reload can reset CLIO and the CPU without clearing DRAM.
+	; Do not accept a retained sentinel or a staged kernel on power-on.
+	ldr	r0, =CLIO_CSTAT_ADDR
+	ldr	r1, [r0]
+	tst	r1, #CSTAT_PON
+	bne	cold_boot
+
 	; Warm-vs-cold check BEFORE touching r6-r8
 	mov	r0, #0x34
 	ldr	r2, [r0]
@@ -67,8 +75,6 @@ launch_start
 	; A resident media-ack reset resumes its interrupted C invocation even
 	; with a staged OS.  Sentinel + hardware reset reason guard the cell.
 	; No stack, timing, vectors, tables, or kernel state are changed here.
-	ldr	r0, =CLIO_CSTAT_ADDR
-	ldr	r1, [r0]
 	tst	r1, #CSTAT_DIPIR_RESET
 	beq	check_staged_kernel
 	mov	r0, #MAGIC_DIPIR_RESUME

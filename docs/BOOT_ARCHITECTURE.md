@@ -27,6 +27,9 @@ The ROM table advertises subsystem `0x10`, a `ROM_DIPIR` record of type
 `0x20` with RAM destination `0x200`, and a `ROM_KERNEL_CD` record of type
 `0x31` referring to the placeholder header. A zero record terminates it.
 
+The launcher treats CLIO's power-on flag as a cold start even when DRAM
+survives the reset, as it can when reloading a BIOS on MiSTer.
+
 Cold reset enters SVC mode with IRQ and FIQ masked (`CPSR` control `0xD3`),
 zeros DRAM `[0, 0x10000)`, installs the exception vector page, and copies the
 resident image from ROM to `0x200`, rounding its copy length to four bytes.
@@ -271,9 +274,10 @@ must have a different valid label, with its own TOC location, and the required
 boot tags. Empty, unreadable, or unsupported media does not take over the
 display, write component memory, or replace the published label or BootData.
 
-A pending resident DIPIR reset is handled before ordinary warm reset:
-with the sentinel valid, CSTAT reset-reason bit `0x40` set, and a nonzero
-continuation at `0x40`, the launcher returns to that continuation using
+When the power-on flag is clear, a pending resident DIPIR reset is handled
+before ordinary warm reset. With the sentinel valid, CSTAT reset-reason
+bit `0x40` set, and a nonzero continuation at `0x40`, the launcher returns
+to that continuation using
 `movs pc,r2`. The helper clears the pending cell and restores its saved
 registers, caller stack, and ROM-bank selection; it does not jump to the
 kernel or rerun cold initialization.

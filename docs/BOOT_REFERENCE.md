@@ -34,6 +34,8 @@ zero through a temporary low-memory ROM alias. ROM word 0 is
 `ldr pc,[pc,#-4]`; word 1 contains `0x03000008`, the high-ROM `launch_start`.
 That entry selects SVC mode with IRQ/FIQ masked (`CPSR=0xD3`) and writes zero
 to DRAM `0x3C`, releasing the overlay before reading persistent boot cells.
+A power-on reset (`CSTAT & 0x01`), including a MiSTer BIOS reload, takes
+the cold path even if DRAM still contains the sentinel and a staged kernel.
 Resident dipir code, data, zero-initialized storage, and its 2 KiB private
 stack occupy low DRAM below `0x8000`; executable disc components start at
 `0x10000`.
@@ -119,9 +121,10 @@ hardware DIPIR latches intact, paints the startup banner once, and calls
 dipir at `0x200`. Returned attempts are retried after 3150 scanline
 transitions (approximately 200 ms), without repainting the banner.
 
-A pending resident DIPIR reset takes precedence over a warm kernel jump.
-With the sentinel valid, CSTAT reset-reason bit `0x40` set, and a nonzero
-continuation at `[0x40]`, launch executes `movs pc,r2` to that continuation,
+A pending resident DIPIR reset takes precedence over a warm kernel jump,
+but not over power-on. With the sentinel valid, CSTAT reset-reason bit
+`0x40` set, and a nonzero continuation at `[0x40]`, launch executes `movs pc,r2`
+to that continuation,
 restoring the interrupted CPSR from SPSR_svc. The resident helper clears
 `[0x40]` and restores the saved ADBIO, `r0..r5`, `r12`, and return address
 from the original stack. It resumes the interrupted invocation without

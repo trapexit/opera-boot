@@ -29,13 +29,41 @@ source /path/to/3do-devkit/activate-env
 make   # produces build/opera-boot.bin
 ```
 
+The ROM has been tested on the MiSTer 3DO core. Reloading the BIOS on that
+core starts a cold boot rather than resuming the previous disc OS.
+
 The resident code, data, and private 2 KiB stack must fit below DRAM address
 `0x8000`; the build checks this constraint. The ROM packer reports the image
 size and hashes.
 
-`tools/` contains only core build tools: `gen_caption.py` generates the startup
-caption, `mapcheck.py` enforces the resident memory limit, and `mkrom.c` packs
-the ROM. Emulator acceptance and disc-inspection utilities live in `test/`.
+`tools/` contains the ROM build tools and the GitHub release helper.
+Emulator acceptance and disc-inspection utilities live in `test/`.
+
+
+## Releasing the ROM
+
+Releasing requires a full Git history. If you have a shallow clone, run
+`git fetch --unshallow` before releasing.
+
+Activate the 3DO DevKit, commit tracked changes, and authenticate with
+`gh auth login --hostname github.com`. Then run:
+
+```sh
+tools/release-to-github              # upload a draft for today's UTC date
+tools/release-to-github 2026-11-30   # use an explicit release date
+```
+
+The tool builds `opera-boot.bin` from committed `HEAD` in a temporary directory
+and uses the same `YYYY-MM-DD` date for the tag and startup caption. It pushes
+the tag, not the branch, and uploads the ROM to the GitHub repository selected
+by `origin`'s push URL (override with `REMOTE`). The release title is
+`Opera Boot YYYY-MM-DD`. Its notes list one bullet per commit since the last
+published GitHub release, newest first, each linking to its commit on GitHub,
+including merge commits. Drafts and unreleased tags do not count. The first
+release lists the full commit history.
+Existing tags are reused only if they point to `HEAD`; they are never moved.
+Review the draft on GitHub, or pass `--publish` to publish it as latest
+immediately after upload.
 
 
 ## Boot diagnostics

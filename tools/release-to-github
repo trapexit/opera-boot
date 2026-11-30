@@ -1,0 +1,175 @@
+#!/bin/sh
+# Build a ROM from committed sources and upload a dated GitHub release.
+
+fail()
+{
+    printf 'opera-boot release: %s\n' "$*" >&2
+    exit 1
+}
+
+usage()
+{
+    cat <<'EOF'
+Usage: tools/release-to-github [--publish] [YYYY-MM-DD]
+
+Build and upload opera-boot.bin as a GitHub draft release. --publish also
+publishes it as latest. The tag and ROM caption use the same date, defaulting
+to today's UTC date. Existing tags are reused only if they point to HEAD.
+The release is titled "Opera Boot YYYY-MM-DD". Its notes list commits since
+the last published GitHub release, newest first (full history for the first).
+
+Environment:
+  REMOTE   Git remote whose push URL selects the repository (default: origin)
+
+Requires a clean tracked tree, the activated 3DO DevKit, and authenticated gh.
+EOF
+}
+
+check_local_tag()
+{
+    if git show-ref --verify --quiet "$ref"; then
+        local_tag=$(git rev-parse --verify "$ref") \
+            || fail "Could not read local tag $tag."
+        [ "$(git rev-parse --verify "${local_tag}^{commit}")" = "$commit" ] \
+            || fail "Local tag $tag points to a different commit. Choose another release date."
+    else
+        local_tag=
+    fi
+}
+
+main()
+{
+    set -eu
+    publish=0
+    tag=
+    for arg do
+        case "$arg" in
+            --publish) publish=1 ;;
+            --help|-h) usage; exit 0 ;;
+            [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9])
+                [ -z "$tag" ] || fail 'Specify only one release date.'
+                tag=$arg ;;
+            *) fail "Unexpected argument: $arg (use --help)." ;;
+        esac
+    done
+    tag=${tag:-$(date -u +%Y-%m-%d)}
+    ref=refs/tags/$tag
+
+    for tool in git make gh awk tar mktemp dirname wc; do
+        command -v "$tool" >/dev/null 2>&1 || fail "Required command not found: $tool"
+    done
+    [ -n "${TDO_DEVKIT_PATH:-}" ] || fail 'Source the 3DO DevKit activate-env before releasing.'
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) \
+        || fail 'Could not locate the tools directory.'
+    root=$(git -C "$script_dir/.." rev-parse --show-toplevel) \
+        || fail 'The script must be inside the opera-boot Git checkout.'
+    cd -- "$root"
+    git diff --quiet && git diff --cached --quiet \
+        || fail 'Commit tracked changes before releasing.'
+    commit=$(git rev-parse --verify HEAD) || fail 'No source commit is available.'
+    check_local_tag
+    [ "$(git rev-parse --is-shallow-repository)" = false ] \
+        || fail 'Fetch the full history before generating release notes.'
+
+    remote=${REMOTE:-origin}
+    url=$(git remote get-url --push -- "$remote") \
+        || fail "Could not find the push URL for remote $remote."
+    case "$url" in
+        https://github.com/*) repo=${url#https://github.com/} ;;
+        git@github.com:*) repo=${url#git@github.com:} ;;
+        ssh://git@github.com/*) repo=${url#ssh://git@github.com/} ;;
+        *) fail 'The selected push URL must be a github.com HTTPS or SSH URL.' ;;
+    esac
+    repo=${repo%/}
+    repo=${repo%.git}
+    gh auth status --hostname github.com \
+        || fail 'Authenticate first with gh auth login --hostname github.com.'
+    repo=$(gh repo view "github.com/$repo" --json nameWithOwner --jq .nameWithOwner) \
+        || fail 'Could not resolve the release repository.'
+    [ -n "$repo" ] || fail 'GitHub returned an empty repository name.'
+    repo=github.com/$repo
+
+    release_rows=$(gh api --paginate \
+        "repos/${repo#github.com/}/releases?per_page=100" \
+        --jq '.[] | select(.draft == false) | [.published_at // "", .tag_name] | @tsv') \
+        || fail 'Could not determine the last published GitHub release.'
+    previous_tag=$(printf '%s\n' "$release_rows" | awk -F '\t' '
+        $1 != "" && $1 > latest { latest = $1; tag = $2 }
+        END { print tag }
+    ')
+    range=$commit
+    if [ -n "$previous_tag" ]; then
+        git fetch --no-tags -- "$url" "refs/tags/$previous_tag" \
+            || fail "Could not fetch the previous release tag $previous_tag."
+        previous_commit=$(git rev-parse --verify 'FETCH_HEAD^{commit}') \
+            || fail "Could not resolve the previous release tag $previous_tag."
+        range=$previous_commit..$commit
+    fi
+
+    remote_tag_exists=0
+    if remote_tags=$(git ls-remote --exit-code --tags -- "$url" "$ref" "$ref^{}"); then
+        remote_commit=$(printf '%s\n' "$remote_tags" | awk '
+            $2 ~ /\^\{\}$/ { peeled = $1; next }
+            { direct = $1 }
+            END { print peeled ? peeled : direct }
+        ')
+        [ "$remote_commit" = "$commit" ] \
+            || fail "Remote tag $tag points to a different commit. Choose another release date."
+        remote_tag_exists=1
+    else
+        [ "$?" -eq 2 ] || fail 'Could not check remote release tags.'
+    fi
+
+    # A fresh committed snapshot excludes both untracked inputs and stale objects.
+    mkdir -p build || fail 'Could not create the build directory.'
+    scratch=$(mktemp -d "$root/build/release.XXXXXXXX") \
+        || fail 'Could not create a release build directory.'
+    trap 'rm -rf -- "$scratch"' EXIT
+    trap 'exit 1' HUP INT TERM
+    git archive --output="$scratch/source.tar" "$commit" &&
+        tar -xf "$scratch/source.tar" -C "$scratch" \
+        || fail 'Could not extract committed sources.'
+    printf 'Building %s from %s for %s...\n' "$tag" "$commit" "$repo"
+    make -C "$scratch" all "BUILD_DATE=$tag" || fail 'Build failed; no tag was created.'
+    asset=build/opera-boot.bin
+    size=$(wc -c < "$scratch/$asset") && [ "$size" -eq 131072 ] \
+        || fail 'Expected a 128 KiB opera-boot.bin; no tag was created.'
+    [ "$(git rev-parse --verify HEAD)" = "$commit" ] \
+        || fail 'HEAD changed during the build; no tag was created.'
+    notes="$scratch/build/release-notes.md"
+    git log --no-patch --no-notes --no-show-signature \
+        --format="- [%s](https://github.com/${repo#github.com/}/commit/%H)" "$range" > "$notes" \
+        || fail 'Could not generate the commit list; no tag was created.'
+
+    check_local_tag
+    if [ -z "$local_tag" ]; then
+        if [ "$remote_tag_exists" -eq 1 ]; then
+            git fetch --no-tags -- "$url" "$ref:$ref" \
+                || fail "Could not fetch existing release tag $tag."
+        else
+            git tag -a "$tag" "$commit" -m "opera-boot $tag" \
+                || fail "Could not create local tag $tag."
+        fi
+        check_local_tag
+    fi
+    if [ "$remote_tag_exists" -eq 0 ]; then
+        [ -n "$local_tag" ] || fail "Local tag $tag disappeared."
+        git push --no-follow-tags -- "$url" "$local_tag:$ref" \
+            || fail "Tag push failed; local tag $tag remains. No GitHub release was created."
+    fi
+
+    cd -- "$scratch"
+    gh release create "$tag" --repo "$repo" --verify-tag --draft \
+        --notes-file "$notes" --title "Opera Boot $tag" "$asset" \
+        || fail "Release upload failed; tag $tag remains. Inspect any GitHub draft before retrying."
+    if [ "$publish" -eq 1 ]; then
+        gh release edit "$tag" --repo "$repo" --verify-tag --draft=false --latest \
+            || fail "Publication failed; inspect the draft for $tag."
+        printf 'Published %s as the latest release in %s.\n' "$tag" "$repo"
+    else
+        printf 'Uploaded draft %s in %s. Review its notes and ROM, then publish:\n' "$tag" "$repo"
+        printf '  gh release edit %s --repo %s --verify-tag --draft=false --latest\n' "$tag" "$repo"
+    fi
+}
+
+main "$@"

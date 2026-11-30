@@ -4,17 +4,9 @@
  * loader.c: OS/misc/splash component loading from CD and the in-DRAM
  * relocation contract Sherry expects on handoff.
  *
- * Disc model (per tag, vendor semantics):
- *   rt_Size bytes total = payload + 64-byte trailing signature; the
- *   number of blocks read is ceil(rt_Size/2048).  Payload is staged at
- *   STAGE_ADDR, then relocated into the component area that starts at
- *   COMPONENT_BASE and grows upward:
- *     - first file of a component: no round-up
- *     - later files: rounded up to a page (dramSize/64 = 32KB @ 2MB)
- *     - the kernel file additionally gets its _3DO_Stack region
- *       reserved below it
- *     - after each file the load pointer advances by the *live* AIF
- *      image size (RO + RW + zero-init; debug area not counted)
+ * Disc tags give the byte count including the trailing signature. Reads
+ * stage whole sectors; executable records supply the final load address.
+ * Neither staging nor relocation may overwrite an earlier component.
  */
 #include "opera-boot.h"
 
@@ -61,33 +53,77 @@ static u32 dram_size_bytes(void)
  * DRAM top instead. */
 static u32 g_stage_bytes;
 
-int load_component(u32 first_block, u32 size)
-{
-	u8 *dst = (u8 *)STAGE_ADDR;
-	u32 n;
-	u32 i;
-  u32 stage_capacity = (dram_size_bytes() - STAGE_ADDR);
 
-  // Bound the original size before sector rounding can overflow. The
-  // rounded span must also fit because even the last read writes 2048 bytes.
-  if((size == 0) ||
-     (size > stage_capacity) ||
-     ((blocks_for(size) << 11) > stage_capacity))
+// All published component ranges have a checked end and a nonzero size.
+static
+int
+_overlaps_components(u32 start_, u32 end_)
+{
+  u32 i;
+
+  for(i = 0; i < g_num_components; i++)
+    {
+      const Component *component = &g_components[i];
+      u32 addr = component->comp_Address;
+
+      if((start_ < (addr + component->comp_Size)) && (addr < end_))
+        return 1;
+    }
+
+  return 0;
+}
+
+
+int
+load_component(u32 first_block_, u32 size_)
+{
+  u8 *dst = (u8 *)STAGE_ADDR;
+  u32 top = dram_size_bytes();
+  u32 stage_capacity = (top > STAGE_ADDR) ? (top - STAGE_ADDR) : 0;
+  u32 stage_size;
+  u32 n;
+  u32 i;
+
+  g_stage_bytes = 0;
+  // Bound the original size before sector rounding can overflow.
+  if((size_ == 0) || (size_ > stage_capacity))
     {
       kprint(OPERA_BOOT_LOG_PREFIX "badsize\r\n");
       return -1;
     }
 
-	g_stage_bytes = size;
-	n = blocks_for(size);
-	for (i = 0; i < n; i++) {
-		mei_wait_lines(1);
-		if (mei_read_block(first_block + i, dst) < 0)
-			return -1;
-		dst += DISC_BLOCK_SIZE;
-	}
-	return 0;
+  n = blocks_for(size_);
+  stage_size = (n << 11);
+  if(stage_size > stage_capacity)
+    {
+      kprint(OPERA_BOOT_LOG_PREFIX "badsize\r\n");
+      return -1;
+    }
+
+  // Even the last sector read writes its full block.
+  if(_overlaps_components(STAGE_ADDR, (STAGE_ADDR + stage_size)))
+    {
+      kprint(OPERA_BOOT_LOG_PREFIX "stageoverlap\r\n");
+      return -1;
+    }
+
+  for(i = 0; i < n; i++)
+    {
+      if(mei_wait_lines(1) < 0)
+        {
+          kprint(OPERA_BOOT_LOG_PREFIX "vcnttimeout\r\n");
+          return -1;
+        }
+
+      if(mei_read_block((first_block_ + i), dst) < 0)
+        return -1;
+      dst += DISC_BLOCK_SIZE;
+    }
+
+  g_stage_bytes = size_;
+  return 0;
 }
+
 
 static u32 add_component(u32 addr, u32 size)
 {
@@ -173,14 +209,15 @@ relocate_component(void)
       img++;
       rec_size = *img++;
 
-      // Disc records have no signature backing: retain the AIF, destination,
-      // DRAM, staging-overlap and declared-payload bounds before copying.
+      // Keep the word copy aligned and within both declared payload and DRAM.
       // The top guard precedes rec_addr + rec_size, so that sum cannot wrap.
       if((rec_size < AIF_SIZEOF) ||
+         (((rec_addr | rec_size) & (sizeof(u32) - 1)) != 0) ||
          (rec_addr < COMPONENT_BASE) || (rec_addr >= top) ||
          (rec_size > (top - rec_addr)) ||
+         (rec_size > (stage_end - (u32)img)) ||
          ((rec_addr < stage_top) && ((rec_addr + rec_size) > STAGE_ADDR)) ||
-         (((u32)(const u8 *)img + rec_size) > stage_end))
+         (_overlaps_components(rec_addr, (rec_addr + rec_size))))
         {
           kprint(OPERA_BOOT_LOG_PREFIX "badrec\r\n");
           return -1;
@@ -229,17 +266,35 @@ void relocate_old_misc(void)
 	ob_build_old_misc(miscaddr);
 }
 
-void clear_gaps(void)
+void
+clear_gaps(void)
 {
-	u32 i;
-	for (i = 0; i + 1 < g_num_components; i++) {
-		u32 end = g_components[i].comp_Address +
-			  g_components[i].comp_Size;
-		u32 next = g_components[i + 1].comp_Address;
-		if (next < end)
-			return;
-		u32_fill((u32 *)end, next - end);
-	}
+  u32 count = g_num_components;
+  u32 end = 0;
+  u32 i;
+
+  // At most MAX_OS_COMPONENTS passes. Leave role order intact by finding
+  // the lowest remaining address before clearing each gap.
+  for(i = 0; i < count; i++)
+    {
+      const Component *next = NULL;
+      u32 j;
+
+      for(j = 0; j < count; j++)
+        {
+          const Component *component = &g_components[j];
+          u32 addr = component->comp_Address;
+
+          if((addr >= end) && ((next == NULL) || (addr < next->comp_Address)))
+            next = component;
+        }
+
+      if(next == NULL)
+        return;
+      if(end != 0)
+        u32_fill((u32 *)end, (next->comp_Address - end));
+      end = (next->comp_Address + next->comp_Size);
+    }
 }
 
 /* Point vector 0x10 at the dabt net for the duration of a boot

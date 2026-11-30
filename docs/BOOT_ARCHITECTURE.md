@@ -179,8 +179,9 @@ verified nor subtracted. Boot-strap and overlay tags are not executed.
 
 Read each component into DRAM `0xA0000`, in complete 2048-byte sectors.
 Before reading, reject zero byte lengths, lengths greater than
-`DRAM_top - 0xA0000`, and lengths whose sector-rounded span exceeds that
-capacity. The original length is checked before adding 2047 for rounding.
+`DRAM_top - 0xA0000`, lengths whose sector-rounded span exceeds that
+capacity, and staging ranges that would overwrite an earlier component.
+The original length is checked before adding 2047 for rounding.
 
 The component order is:
 
@@ -205,10 +206,9 @@ terminator may contain padding or signatures. Across misc and OS there can
 be at most eight executable components.
 
 A payload must contain at least the 128-byte AIF header. Its mastered
-destination must be at least `0x10000`, fit below DRAM top, and not overlap
-the sector-rounded staging span. The loader copies words to that address;
-it does not choose a new base or add a kernel-stack reservation. The format
-expects word-aligned addresses and payload sizes.
+destination and size must be word-aligned, fit in `[0x10000, DRAM_top)`,
+and not overlap staging or an earlier component's copied range. The loader
+does not choose a new base or add a kernel-stack reservation.
 
 AIF RO, RW, and ZI sizes (header words 5, 6, and 8) update the running load
 pointer, with 1 KiB rounding before OS relocation. They do not override the

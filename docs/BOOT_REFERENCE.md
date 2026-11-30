@@ -243,7 +243,8 @@ misc `0x10`, app splash `0x14`, and device permissions `0x17`.
 Components stage at DRAM `0xA0000`, with sector-rounded reads. Zero size,
 original size beyond `dram_size - 0xA0000`, or a rounded span beyond that
 capacity is rejected before reading. The original-size guard precedes
-rounding so `size + 2047` cannot wrap into an accepted read.
+rounding so `size + 2047` cannot wrap into an accepted read. The rounded
+destination must also be clear of already loaded components.
 
 Each modern misc/OS image has an 8-byte prelude followed by word-aligned
 records: a destination address, a byte size, then executable bytes. A zero

@@ -47,6 +47,7 @@ typedef signed long    s32;
 #define CLIO_ADBIO        (*(volatile u32*)(CLIO_BASE + 0x84))
 
 #define VCNT_MASK      0x000007FF
+#define OB_VIDEO_POLL_LIMIT 0x100000UL
 
 /* Expansion bus (CLIO + 0x400), unit slots at +0x100/+0x140/... */
 #define XBUS_BASE      0x03400400
@@ -354,7 +355,7 @@ int   mei_session_info(u8 *flags);
 int   mei_read_toc(u8 track, TOCInfo *toc);
 int   mei_read_block(u32 blk, u8 *dst);   /* 0 ok, -1 error */
 void  mei_spin_up(void);
-void  mei_wait_lines(u32 lines);          /* VCNT-based pacing */
+int   mei_wait_lines(u32 lines);          // 0 on success, -1 if VCNT stops.
 
 /* label.c */
 int   disc_probe_label(DiscLabel *dl, u32 first_block, u32 *label_block);

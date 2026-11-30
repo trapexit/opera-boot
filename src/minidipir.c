@@ -536,10 +536,13 @@ static int disc_shape_ok(u32 *first_block)
  * ONLY device traffic on this path - a wedged device may not answer. */
 static void xbus_poll_reset_settle(void)
 {
-	XB_POLL = XBUS_POLL_RESET;
-	mei_wait_lines(1575);		/* ~100 ms */
-	XB_POLL = 0;
-	mei_wait_lines(9450);		/* ~600 ms */
+  int asserted;
+
+  XB_POLL = XBUS_POLL_RESET;
+  asserted = mei_wait_lines(1575); // About 100 ms.
+  XB_POLL = 0;
+  if((asserted < 0) || (mei_wait_lines(9450) < 0)) // About 600 ms.
+    kprint(OPERA_BOOT_LOG_PREFIX "vcnttimeout\r\n");
 }
 
 static void dipir_body(void)

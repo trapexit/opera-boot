@@ -284,21 +284,39 @@ paint_banner
 	ldmfd	sp!, {r0, pc}
 
 ; ----------------------------------------------------------------------
-; wait_200ms: poll CLIO VCNT (0x03400034) for ~200ms of scanline ticks.
+; wait_200ms: give up after a bounded wait for each new scanline.
+; Local call, clobbers r0-r4 and r12.
 wait_200ms
 	ldr	r0, =0x03400034
 	ldr	r3, =VCNT_MASK
 	ldr	r1, [r0]
 	and	r1, r1, r3
 	ldr	r2, =BANNER_LINES
+wait_200ms_next
+	mov	r4, #VIDEO_POLL_LIMIT
 wait_200ms_loop
 	ldr	r12, [r0]
 	and	r12, r12, r3
 	cmp	r12, r1
-	beq	wait_200ms_loop
+	bne	wait_200ms_tick
+	subs	r4, r4, #1
+	bne	wait_200ms_loop
+	ldr	r0, =vcnt_timeout_message
+	ldr	r1, =0x03300000
+wait_200ms_report
+	ldrb	r2, [r0], #1
+	cmp	r2, #0
+	strne	r2, [r1]
+	bne	wait_200ms_report
+	mov	pc, lr
+wait_200ms_tick
 	mov	r1, r12
 	subs	r2, r2, #1
-	bne	wait_200ms_loop
+	bne	wait_200ms_next
 	mov	pc, lr
+
+vcnt_timeout_message
+	DCB	"opera-boot: vcnttimeout",13,10,0
+	ALIGN
 
 	END

@@ -27,19 +27,6 @@ static u8 sel_poll(void)
 	return (u8)XB_POLL;
 }
 
-/* Pace retries in scan lines (VCNT ticks), like the launch ROM. */
-static void wait_lines(u32 lines)
-{
-	u32 v = CLIO_VCNT & VCNT_MASK;
-	while (lines--) {
-		u32 nv;
-		do {
-			nv = CLIO_VCNT & VCNT_MASK;
-		} while (nv == v);
-		v = nv;
-	}
-}
-
 // Last status byte: carries the CDMEI_* error/door/disc-in bits.
 static
 int
@@ -237,8 +224,35 @@ mei_read_block(u32 blk_, u8 *dst_)
   return _collect_reply(dst_);
 }
 
-/* Local helper exposed for the retry pacing in minidipir.c. */
-void mei_wait_lines(u32 lines)
+
+// Pace retries by observed VCNT transitions, with a fresh limit for each line.
+int
+mei_wait_lines(u32 lines_)
 {
-	wait_lines(lines);
+  u32 vcnt;
+
+  if(lines_ == 0)
+    return 0;
+
+  vcnt = (CLIO_VCNT & VCNT_MASK);
+  while(lines_ != 0)
+    {
+      u32 polls;
+      u32 next;
+
+      for(polls = OB_VIDEO_POLL_LIMIT; polls != 0; polls--)
+        {
+          next = (CLIO_VCNT & VCNT_MASK);
+          if(next != vcnt)
+            break;
+        }
+
+      if(polls == 0)
+        return -1;
+
+      vcnt = next;
+      lines_--;
+    }
+
+  return 0;
 }

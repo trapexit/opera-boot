@@ -27,7 +27,7 @@ from png_visibility import is_visible
 BOOT_RE = re.compile(r"boot ([0-9A-Fa-f]{8})")
 FAIL_RE = re.compile(
     r"(?:nolabel|not3do|noos|nodisc|nomisc|osread|osfit|miscfit|"
-    r"miscread|badrec|badsize|noxbus|dabt|"
+    r"miscread|badrec|badsize|stageoverlap|badkernel|vcnttimeout|noxbus|dabt|"
     r"(?:^|[\r\n])opera-boot: TRAP (?:undf|pabt|dabt|addr) lr=[0-9A-Fa-f]{8})"
 )
 SECTOR_BYTES = 2048

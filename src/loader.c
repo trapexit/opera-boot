@@ -12,7 +12,6 @@
 
 Component g_components[MAX_OS_COMPONENTS];
 u32 g_num_components;
-u32 g_component_load_addr;
 
 /* Simple, dependency-free word copy/fill (positions are 4-aligned). */
 static void u32_copy(u32 *dst, const u32 *src, u32 bytes)
@@ -179,7 +178,6 @@ relocate_component(void)
       u32 rec_addr;
       u32 rec_size;
       u32 dst;
-      u32 aif_live;
 
       if(((u32)img > stage_end) || ((stage_end - (u32)img) < sizeof(u32)))
         {
@@ -223,18 +221,12 @@ relocate_component(void)
           return -1;
         }
 
-      g_component_load_addr = rec_addr;
       if(g_num_components >= MAX_OS_COMPONENTS)
         return -1;
-      dst = add_component(g_component_load_addr, rec_size);
+      dst = add_component(rec_addr, rec_size);
 
       u32_copy((u32 *)dst, img, rec_size);
       img = (const u32 *)((const u8 *)img + rec_size);
-
-      aif_live = ((((const u32 *)dst)[AIF_RO_SIZE] +
-                   ((const u32 *)dst)[AIF_RW_SIZE]) +
-                  ((const u32 *)dst)[AIF_ZI_SIZE]);
-      g_component_load_addr = (dst + aif_live);
     }
 }
 
@@ -260,8 +252,7 @@ void relocate_old_misc(void)
 	/* Park the rebuild in the dead band below COMPONENT_BASE: with
 	 * relocate_component's record floor (>= COMPONENT_BASE) a
 	 * disc-honored kernel record can then never overwrite it -
-	 * era kernels are mastered at 0x10000.  The running load pointer
-	 * deliberately does not advance. */
+	 * era kernels are mastered at 0x10000. */
 	miscaddr = add_component(OLDMISC_ADDR, OLDMISC_SPAN);
 	ob_build_old_misc(miscaddr);
 }

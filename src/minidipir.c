@@ -86,18 +86,18 @@ static int same_disc_label(const DiscLabel *l)
 	return l->dl_VolumeBlockCount == g_booted_volblocks;
 }
 
-/* Fixed-size read targets: every read writes a full 2048-byte block. */
-typedef union { DiscLabel l; u8 pad[DISC_BLOCK_SIZE]; } LabelBuf;
-static LabelBuf  g_label_buf;
-#define g_label  (g_label_buf.l)
-static RomTag    g_rtt[DISC_BLOCK_SIZE / sizeof(RomTag)];
-/* Runtime-poll probes must NOT target g_label: it is published to the
- * kernel at boot (r7 / bd_BootVolumeLabel) and must stay frozen across
- * polls even when a probe fails (the vendor likewise never rewrites
- * its published label).  Nor may the probe write upper DRAM (the
- * running game owns it).  g_rtt is exactly one block, blob-resident
- * and dead once boot completes, so it is the probe scratch. */
-#define g_probe  (*(DiscLabel *)g_rtt)
+// The published label is written only at handoff. Metadata probes use one
+// resident sector, reused for RomTags after saving the candidate label.
+static DiscLabel g_label;
+static DiscLabel g_CANDIDATE_LABEL;
+static union
+  {
+    DiscLabel label;
+    RomTag tags[DISC_BLOCK_SIZE / sizeof(RomTag)];
+    u8 bytes[DISC_BLOCK_SIZE];
+  } g_DISC_SECTOR;
+#define g_probe (g_DISC_SECTOR.label)
+#define g_rtt   (g_DISC_SECTOR.tags)
 
 /* ------------------------------------------------------------------ */
 /* Boot handoff and fault diagnostics via the Opera kprint channel.    */
@@ -310,16 +310,8 @@ static
 void
 _log_kernel_version(const Component *kernel_)
 {
-  const Bin3DOHeader *header;
+  const Bin3DOHeader *header = (const Bin3DOHeader *)(kernel_->comp_Address + AIF_SIZEOF);
 
-  if(kernel_->comp_Size < (AIF_SIZEOF + sizeof(Bin3DOHeader)))
-    {
-      kprint(OPERA_BOOT_LOG_PREFIX "kernel version metadata unavailable (short image)\r\n");
-      kprint(OPERA_BOOT_LOG_PREFIX "boot-args ABI unavailable (short kernel header)\r\n");
-      return;
-    }
-
-  header = (const Bin3DOHeader *)(kernel_->comp_Address + AIF_SIZEOF);
   kprint(OPERA_BOOT_LOG_PREFIX "kernel version=");
   _log_version(header->b3_nVersion, header->b3_nRevision);
   kprint("\r\n");
@@ -337,20 +329,25 @@ _log_kernel_version(const Component *kernel_)
 #define MCTL_SAFE_MIN 10
 #define MCTL_SAFE_MAX 13
 
-static void wait_vcnt_window(void)
+// Require progress even if a stopped counter happens to read in range.
+static
+int
+_wait_vcnt_range(u32 first_,
+                 u32 last_)
 {
-	u32 v;
-	do {
-		v = CLIO_VCNT & VCNT_MASK;
-	} while (v < MCTL_SAFE_MIN || v >= MCTL_SAFE_MAX);
-}
+  u32 start = (CLIO_VCNT & VCNT_MASK);
+  u32 polls = OB_VIDEO_POLL_LIMIT;
 
-static void wait_vcnt_past(void)
-{
-	u32 v;
-	do {
-		v = CLIO_VCNT & VCNT_MASK;
-	} while (v <= MCTL_SAFE_MAX);
+  do
+    {
+      u32 line = (CLIO_VCNT & VCNT_MASK);
+
+      if((line != start) && (line >= first_) && (line <= last_))
+        return 0;
+    }
+  while(--polls != 0);
+
+  return -1;
 }
 
 /* One-time hardware init the booted OS may rely on (retail-equivalent):
@@ -366,6 +363,7 @@ static u32 g_saved_adbio;
 static int g_STARTUP_VDL_INSTALLED;
 static u32 g_saved_slack;
 static int g_hw_active;
+static int g_RUNTIME_TAKEOVER;
 
 static void hw_init(void)
 {
@@ -397,17 +395,36 @@ static void hw_done(void)
 	g_hw_active = 0;
 }
 
-static void video_on(void)
+static
+int
+_start_video(int replacement_)
 {
-again:
-	wait_vcnt_window();
-	if ((MADAM_MCTL & MCTL_VSCTXEN) == 0) {
-		MADAM_MCTL |= MCTL_VSCTXEN;
-		wait_vcnt_past();
-		goto again;
-	}
-	wait_vcnt_window();
-	MADAM_MCTL |= MCTL_CLUTXEN;
+  if(_wait_vcnt_range(MCTL_SAFE_MIN, (MCTL_SAFE_MAX - 1)) < 0)
+    return -1;
+
+  // From this point the old OS no longer owns the display.
+  if(replacement_)
+    g_RUNTIME_TAKEOVER = 1;
+  install_startup_vdl();
+
+  if((MADAM_MCTL & MCTL_VSCTXEN) == 0)
+    {
+      if(_wait_vcnt_range(MCTL_SAFE_MIN, (MCTL_SAFE_MAX - 1)) < 0)
+        return -1;
+      MADAM_MCTL |= MCTL_VSCTXEN;
+      if(_wait_vcnt_range((MCTL_SAFE_MAX + 1), VCNT_MASK) < 0)
+        return -1;
+    }
+
+  if((MADAM_MCTL & MCTL_CLUTXEN) == 0)
+    {
+      if(_wait_vcnt_range(MCTL_SAFE_MIN, (MCTL_SAFE_MAX - 1)) < 0)
+        return -1;
+      MADAM_MCTL |= MCTL_CLUTXEN;
+    }
+
+  g_STARTUP_VDL_INSTALLED = 1;
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -479,25 +496,30 @@ void ob_trap_c(u32 which, u32 lr)
 
 /* Wait for "drive ready with a disc in place" (retail InitDisc model:
  * the drive gets up to ~4 s per attempt: 80 tries x ~50 ms pacing). */
-static int await_drive(int *errstat)
+static
+int
+await_drive(void)
 {
-	int e;
-	u32 tries;
+  u32 tries;
 
-	for (tries = 0; tries < 80; tries++) {
-		e = mei_dev_error();
-		if (e < 0)
-			return -1;
-		*errstat = e;
-		if ((e & CDMEI_DOORCLOSED) == 0)
-			return -1;          /* door open: banner again */
-		if ((e & CDMEI_DISCIN) == 0)
-			return -1;          /* empty drive */
-		if (e & CDMEI_READY)
-			return 0;
-		mei_wait_lines(787);        /* ~50 ms */
-	}
-	return -1;
+  for(tries = 0; tries < 80; tries++)
+    {
+      int status = mei_dev_error();
+
+      if((status < 0) || ((status & CDMEI_DOORCLOSED) == 0) ||
+         ((status & CDMEI_DISCIN) == 0))
+        break;
+      if((status & CDMEI_READY) != 0)
+        return status;
+      if(mei_wait_lines(787) < 0) // About 50 ms between polls.
+        {
+          kprint(OPERA_BOOT_LOG_PREFIX "vcnttimeout\r\n");
+          return -1;
+        }
+    }
+
+  kprint(OPERA_BOOT_LOG_PREFIX "nodisc\r\n");
+  return -1;
 }
 
 static int disc_shape_ok(u32 *first_block)
@@ -529,12 +551,55 @@ static int disc_shape_ok(u32 *first_block)
 	return 0;
 }
 
-/* Vendor TRYAGAIN recovery (cdipir.c): a dipir-induced abort can leave
- * the drive holding half a command sequence.  POLL-RESET it to a known
- * state for the next attempt (Expansion Spec Aug-1993 timings: 100 ms
- * asserted, 600 ms released; 15.75 VCNT lines/ms).  Deliberately the
- * ONLY device traffic on this path - a wedged device may not answer. */
-static void xbus_poll_reset_settle(void)
+// On runtime polls, a label at the old track start is a fast same-disc
+// path. Confirm a replacement using its own TOC before taking over.
+static
+int
+_probe_boot_disc(int  has_kernel_,
+                 u32 *first_block_,
+                 u32 *label_block_)
+{
+  int status = await_drive();
+  int have_label = 0;
+
+  if(status < 0)
+    return -1;
+  if((status & CDMEI_SPINNING) == 0)
+    mei_spin_up();
+  if(has_kernel_ && (disc_probe_label(&g_probe, g_booted_first_block, label_block_) == 0))
+    {
+      if(same_disc_label(&g_probe))
+        return -1;
+      have_label = 1;
+    }
+
+  if(disc_shape_ok(first_block_) < 0)
+    {
+      kprint(OPERA_BOOT_LOG_PREFIX "not3do\r\n");
+      return -1;
+    }
+
+  if(!have_label || (*first_block_ != g_booted_first_block))
+    {
+      if(disc_probe_label(&g_probe, *first_block_, label_block_) < 0)
+        {
+          kprint(OPERA_BOOT_LOG_PREFIX "nolabel\r\n");
+          return -1;
+        }
+
+      if(has_kernel_ && same_disc_label(&g_probe))
+        return -1;
+    }
+
+  ob_memcpy(&g_CANDIDATE_LABEL, &g_probe, sizeof(g_CANDIDATE_LABEL));
+  return 0;
+}
+
+// An aborted transfer can leave the drive mid-command. Use the vendor's
+// POLL RESET sequence and always release RESET, even if VCNT stops.
+static
+void
+xbus_poll_reset_settle(void)
 {
   int asserted;
 
@@ -553,67 +618,30 @@ static void dipir_body(void)
 	u32 first_block, label_block, rtt_block;
 	u32 os_addr;
   u32 kern_index;
-	int errstat;
-  int has_kernel;
-
-	/* Fresh state each entry (the blob is re-entered on disc change). */
-	g_num_components = 0;
-	g_component_load_addr = COMPONENT_BASE;
-	g_bootdata.bd_Version = 1;
-	g_bootdata.bd_DevicePerms = 0;
-	g_bootdata.bd_BootVolumeLabel = &g_label;
+  int has_kernel = (*(volatile u32 *)MAGIC_KERNELADR != FAKEHDR_ADDR);
 
 	if (mei_init() < 0) {
 		kprint(OPERA_BOOT_LOG_PREFIX "noxbus\r\n");
 		return;
 	}
 
-  has_kernel = (*(volatile u32 *)MAGIC_KERNELADR != FAKEHDR_ADDR);
-  if(has_kernel) {
-		/* Runtime re-entry (the OS pokes vector 0 on its own
-		 * schedule).  Same disc still in the drive?  One label
-		 * read answers it; get out without touching the running
-		 * system.  A changed/missing label falls through to the
-		 * full boot path (also the multi-disc swap path). */
-		int e;
-		u32 lb;
-		/* Probe at the booted disc's own first block (TOC-derived);
-		 * hardcoding 150 would miss every label avatar on a disc
-		 * whose data track starts elsewhere and force a full
-		 * re-boot of a running system. */
-		if (await_drive(&e) == 0 &&
-		    disc_probe_label(&g_probe, g_booted_first_block, &lb) == 0 &&
-		    same_disc_label(&g_probe))
-			return;
-	}
-
-  // The no-disc loop leaves the ROM's display alone. A reset can clear the
-  // hardware enables without clearing the resident state.
-  if(has_kernel || !g_STARTUP_VDL_INSTALLED ||
-     ((MADAM_MCTL & (MCTL_VSCTXEN | MCTL_CLUTXEN)) != (MCTL_VSCTXEN | MCTL_CLUTXEN)))
+  if(!has_kernel)
     {
-      install_startup_vdl();
-      video_on();
-      g_STARTUP_VDL_INSTALLED = 1;
+      // Leave an already working no-disc display alone across retries.
+      if((!g_STARTUP_VDL_INSTALLED ||
+          ((MADAM_MCTL & (MCTL_VSCTXEN | MCTL_CLUTXEN)) !=
+           (MCTL_VSCTXEN | MCTL_CLUTXEN))) &&
+         (_start_video(0) < 0))
+        {
+          kprint(OPERA_BOOT_LOG_PREFIX "vcnttimeout\r\n");
+          return;
+        }
+
+      hw_init();
     }
 
-  hw_init();
-
-	if (await_drive(&errstat) < 0) {
-		kprint(OPERA_BOOT_LOG_PREFIX "nodisc\r\n");
-		return;
-	}
-	if ((errstat & CDMEI_SPINNING) == 0)
-		mei_spin_up();
-
-	if (disc_shape_ok(&first_block) < 0) {
-		kprint(OPERA_BOOT_LOG_PREFIX "not3do\r\n");
-		return;
-	}
-	if (disc_probe_label(&g_label, first_block, &label_block) < 0) {
-		kprint(OPERA_BOOT_LOG_PREFIX "nolabel\r\n");
-		return;
-	}
+  if(_probe_boot_disc(has_kernel, &first_block, &label_block) < 0)
+    return;
 	rtt_block = label_block + 1;
 	if (disc_read_rtt(g_rtt, rtt_block) < 2) {
 		kprint(OPERA_BOOT_LOG_PREFIX "nortt\r\n");
@@ -633,8 +661,18 @@ static void dipir_body(void)
 	}
 
 	rt_perms = disc_find_rt(g_rtt, RSANODE, RSA_DEV_PERMS);
-	if (rt_perms != NULL)
-		g_bootdata.bd_DevicePerms = rt_perms->rt_Reserved3[0];
+  if(has_kernel)
+    {
+      if(_start_video(1) < 0)
+        {
+          kprint(OPERA_BOOT_LOG_PREFIX "vcnttimeout\r\n");
+          return;
+        }
+
+      hw_init();
+    }
+
+  g_num_components = 0;
 
 	if (rt_misc->rt_Type == RSA_OLD_MISCCODE) {
 		/* C&B-era: the misc library rides inside the OS image. */
@@ -666,17 +704,13 @@ static void dipir_body(void)
                          splash_pattern);
 	}
 
-	/* OS component: first file on a 1KB boundary.  The kernel's
-	 * _3DO_Stack region is NOT added: mastering already folded it into
-	 * the recorded load address. */
+  // The mastered kernel destination already includes any stack reserve.
 	{
 		if (load_component(rt_os->rt_Offset + rtt_block,
 				   rt_os->rt_Size) < 0) {
 			kprint(OPERA_BOOT_LOG_PREFIX "osread\r\n");
 			return;
 		}
-		g_component_load_addr =
-			(g_component_load_addr + 1023) & ~1023;
 		kern_index = g_num_components;
 		if (relocate_component() < 0) {
 			kprint(OPERA_BOOT_LOG_PREFIX "osfit\r\n");
@@ -684,6 +718,17 @@ static void dipir_body(void)
 		}
 		os_addr = g_components[kern_index].comp_Address;
 	}
+
+  if(g_components[kern_index].comp_Size < (AIF_SIZEOF + sizeof(Bin3DOHeader)))
+    {
+      kprint(OPERA_BOOT_LOG_PREFIX "badkernel\r\n");
+      return;
+    }
+
+  ob_memcpy(&g_label, &g_CANDIDATE_LABEL, sizeof(g_label));
+  g_bootdata.bd_Version = 1;
+  g_bootdata.bd_DevicePerms = ((rt_perms == NULL) ? 0 : rt_perms->rt_Reserved3[0]);
+  g_bootdata.bd_BootVolumeLabel = &g_label;
 
   _log_disc(first_block, label_block, rtt_block);
   _log_tag("OS", rt_os, rtt_block);
@@ -737,22 +782,37 @@ static void dipir_body(void)
 	/* not reached */
 }
 
-/* ------------------------------------------------------------------ */
-/* dipir vector 0 entry: run the boot attempt under the dabt net.     */
-/* A caught abort interrupted an MEI transaction mid-stream; reset    */
-/* the bus and hand control back to the launch banner/retry loop.     */
-/* ------------------------------------------------------------------ */
-void dipir_c(void)
+// After takeover, display or component writes may have destroyed live OS
+// state. Enter the ROM's cold path instead of returning to that OS.
+static
+void
+_restart_launcher(void)
 {
-	ob_arm_dabt_net();
-	if (ob_setjmp(g_jb) != 0) {
-		kprint(OPERA_BOOT_LOG_PREFIX "dabt\r\n");
-		xbus_poll_reset_settle();
-		hw_done();
-		ob_disarm_dabt_net();
-		return;
-	}
-	dipir_body();
-	hw_done();
-	ob_disarm_dabt_net();
+  void (*launch)(void) = (void (*)(void))(*(volatile u32 *)MAGIC_RESET);
+
+  CLIO_ADBIO &= ~ADBIO_ROM2_SELECT;
+  *(volatile u32 *)MAGIC_SENTINEL = 0;
+  launch();
+}
+
+
+void
+dipir_c(void)
+{
+  g_RUNTIME_TAKEOVER = 0;
+  ob_arm_dabt_net();
+  if(ob_setjmp(g_jb) != 0)
+    {
+      kprint(OPERA_BOOT_LOG_PREFIX "dabt\r\n");
+      xbus_poll_reset_settle();
+    }
+  else
+    {
+      dipir_body();
+    }
+
+  hw_done();
+  ob_disarm_dabt_net();
+  if(g_RUNTIME_TAKEOVER)
+    _restart_launcher();
 }

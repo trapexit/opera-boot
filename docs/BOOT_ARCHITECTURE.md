@@ -210,11 +210,9 @@ destination and size must be word-aligned, fit in `[0x10000, DRAM_top)`,
 and not overlap staging or an earlier component's copied range. The loader
 does not choose a new base or add a kernel-stack reservation.
 
-AIF RO, RW, and ZI sizes (header words 5, 6, and 8) update the running load
-pointer, with 1 KiB rounding before OS relocation. They do not override the
-next record's destination. The first executable from the OS list is the
-kernel; the first component overall supplies the misc address. The loader
-clears ascending gaps between copied components, stopping at an overlap.
+The first executable from the OS list is the kernel and must also contain
+its 3DO header. The first component overall supplies the misc address.
+Gap clearing follows ascending address order without changing either role.
 
 Legacy `RSA_OLD_MISCCODE` uses a 3072-byte component at `0xC000`: instructions
 `MOV r0,pc` and `MOV pc,r8`, followed by 14 absolute routine pointers.
@@ -268,10 +266,10 @@ the same timing-family answers.
 
 Runtime vector-0 re-entry attaches to MEI and probes a label using the saved
 track start. An equal 32-byte volume identifier and block count return to
-the caller without changing the running OS's video, timer, or ADBIO state.
-This is a content comparison, not authentication. A different disc takes
-the full boot path. The published label remains unchanged during a
-same-disc probe.
+the caller. This is a content comparison, not authentication. A replacement
+must have a different valid label, with its own TOC location, and the required
+boot tags. Empty, unreadable, or unsupported media does not take over the
+display, write component memory, or replace the published label or BootData.
 
 A pending resident DIPIR reset is handled before ordinary warm reset:
 with the sentinel valid, CSTAT reset-reason bit `0x40` set, and a nonzero
@@ -285,12 +283,14 @@ the launcher resets only the SVC stack to `DRAM_top - 16` and jumps to
 that kernel with the caller's `r6`–`r8`, preserving cached timing. Without
 such a kernel it follows cold reset.
 
-Ordinary drive, label, table, or required-component failures restore any
-saved ADBIO/slack state and the caller's data-abort vector, then return to
-the entry caller. Cold-launch calls retry; runtime calls return to the OS.
-A caught data abort clears MADAM's abort latch, asserts
-XBUS reset for 1575 scanline changes, releases it for 9450 changes, and
-returns through the same cleanup path. Unhandled or early-kernel faults
-report a trap and stop. Scanline-based waits require a running video counter;
-unlike command polling and timing detection, they have no iteration timeout.
+Failed attempts restore saved ADBIO/slack state and the data-abort vector.
+Cold-launch calls retry. Before takeover, runtime failures return to the
+running OS. After takeover, a failure returns to the cold launcher rather
+than resume a potentially overwritten OS.
+
+A caught data abort clears MADAM's abort latch and asserts XBUS reset for
+1575 scanline changes, followed by 9450 changes with reset released. All
+scanline waits are bounded. A stopped counter reports `vcnttimeout`; a
+timeout cannot leave XBUS reset asserted. Unhandled or early-kernel faults
+report a trap and stop.
 

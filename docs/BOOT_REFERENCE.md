@@ -74,8 +74,8 @@ The timer configuration cascades timers 14 and 15 at approximately 1 ms.
 Scanline-based delays use approximately 15.75 line transitions per ms.
 The MCTL enable sequence uses the safe window `10 <= (VCNT & 0x7FF) < 13`:
 VSCTXEN is enabled first, then the next frame's safe window enables CLUTXEN.
-VCNT-based delays and video-window waits have no stopped-counter timeout;
-only timing classification and XBUS polling have explicit iteration limits.
+Scanline waits are bounded and report `vcnttimeout` when the counter
+stops. A video timeout does not enable DMA outside the safe window.
 
 Interrupt offsets `+0x48` and `+0x68` set enables; they are not disable
 registers. Handoff clears enables through `+0x4C`/`+0x6C` and clears pending
@@ -170,19 +170,16 @@ unsupported. There are no geometry queries or timing-switch operations.
 
 ## Full boot and runtime re-entry
 
-1. Attach to MEI CD unit 0 and flush stale status. If a kernel is already
-   published, await the drive and probe labels using the saved booted disc's
-   TOC-derived first block. Matching volume identifier and block count return
-   immediately, without video, timer, ADBIO, or startup-VDL initialization.
-   Disc unique identifiers are not used. The probe uses resident scratch
-   storage rather than modifying the label published to the kernel or the
-   running title's upper DRAM.
-2. When taking over the display, publish the startup VDL before enabling
-   video. Cold-launch retries leave it in place while video remains
-   enabled. Initialize timers/ADBIO and poll device status up to 80 times
-   with 787-line delays (approximately 50 ms). An open door, missing disc,
-   command failure, or exhaustion returns. Once ready, send spin-up if the
-   spinning bit is absent.
+1. Attach to MEI CD unit 0 and flush stale status. Cold launch publishes
+   its startup VDL before enabling video, preserving it on ordinary
+   retries, and initializes timers and ADBIO.
+2. Poll device status up to 80 times with 787-line delays (approximately
+   50 ms). An open door, missing disc, command failure, or exhaustion
+   returns. Once ready, send spin-up if the spinning bit is absent.
+   On runtime re-entry, first probe using the saved track start. A match
+   on volume identifier and block count returns immediately. Disc unique
+   identifiers are not used. Probes use resident scratch, not the
+   published label or the running title's upper DRAM.
 3. Check disc shape: DiscId 0, first track 1, last track at least 1, no
    multisession flag (`0x80`), and track 1 marked digital data (`AddrCntrl & 4`).
    Audio-preemphasis (`1`) and four-channel (`8`) flags are rejected.
@@ -191,6 +188,9 @@ unsupported. There are no geometry queries or timing-switch operations.
    at least two tags. An OS tag and a modern or old misc tag are required.
    Device permissions come from `RSA_DEV_PERMS.rt_Reserved3[0]` as a
    32-bit value, defaulting to zero.
+   Runtime re-entry takes over the display only after finding a different
+   label and the required tags. Failure before takeover returns to the
+   running OS without replacing its display or boot metadata.
 5. Load and relocate modern misc. For `RSA_OLD_MISCCODE`, preload the OS
    image and publish the resident old-misc replacement instead. Then load
    and display an optional app splash. A failed or invalid optional splash
@@ -254,19 +254,13 @@ must contain at least one executable of its own; trailing signature or
 padding after an in-bounds terminator is accepted. At most eight components
 are retained, including the old-misc replacement when present.
 
-Each record is at least 128 bytes, has a destination in
-`[0x10000, dram_size)`, fits in DRAM, and does not overlap the sector-rounded
-staging span. The mastered destination address is authoritative; no extra
-kernel stack reserve is added. After each executable, the running pointer
-is set to destination plus AIF RO+RW+ZI sizes (header words 5, 6, and 8).
-It is rounded to 1 KiB before OS relocation; record addresses still determine
-actual placement. Consecutive non-overlapping component gaps are zeroed
-before handoff.
-
-Word alignment is a format assumption, not an explicit record validation.
-The loader does not validate AIF live-size sums, reject overlaps between
-separate relocated components, or require a complete 3DO header beyond the
-128-byte AIF minimum. Copies operate in whole words.
+Each record is at least 128 bytes. The destination and size must be
+word-aligned, and the copied range must fit in `[0x10000, dram_size)`
+without overlapping staging or any earlier component. The mastered
+destination is authoritative; no extra stack reserve is added and the
+AIF live-size fields do not affect placement. Before handoff the loader
+clears gaps by ascending address without changing the component record
+order. The kernel must contain a complete 3DO header after its AIF header.
 
 These are loader bounds, not signature authentication. RSA services return
 success unconditionally; this ROM does not authenticate disc content.
@@ -435,10 +429,10 @@ save. The stackless handler reads/clears MADAM's abort reason, changes
 ABT to SVC while retaining interrupt masks, and restores the saved context.
 A caught abort reports `dabt`, asserts XBUS POLL RESET for 1575 scanline
 transitions (about 100 ms), releases it for 9450 transitions (about 600 ms),
-restores saved slack, ADBIO selection, and the previous vector, and returns.
-There are no other drive commands during that recovery sequence. An unarmed
-abort is fatal. Other failed boot attempts also return after cleanup; they
-are not fatal traps.
+and restores saved slack, ADBIO selection, and the previous vector. RESET
+is released even on timeout. An unarmed abort is fatal. If a confirmed
+replacement attempt fails after display takeover, cleanup returns control
+to the cold launcher rather than resume an OS whose memory may have changed.
 
 Before kernel entry, undefined, address, prefetch-abort, and data-abort
 vectors become fault-reporting traps. The recovery net is disarmed without
@@ -471,8 +465,8 @@ addresses/sizes, kernel AIF sizes, kernel version/revision, and boot-argument AB
 before the final `boot` marker. Only selected tags are reported; their versions
 do not affect selection. The kernel version comes from its own 3DO header, not
 the OS tag. Old-misc reconstruction is explicitly identified as resident code.
-Optional absent tags are marked missing. Additional AIF/3DO diagnostic reads
-are bounded by the recorded kernel payload size; short metadata is unavailable.
+Optional absent tags are marked missing. A kernel with a short header
+reports `badkernel` instead of attempting handoff.
 
 Volume text reads are bounded to 32 bytes. Trailing NUL padding is omitted;
 embedded controls, non-ASCII bytes, quotes, and backslashes use `\xHH` escapes.

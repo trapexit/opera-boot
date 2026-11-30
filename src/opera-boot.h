@@ -45,6 +45,7 @@ typedef signed long    s32;
 #define CLIO_CLRINT1      (*(volatile u32*)(CLIO_BASE + 0x64))
 #define CLIO_CLRINT1EN    (*(volatile u32*)(CLIO_BASE + 0x6C))
 #define CLIO_ADBIO        (*(volatile u32*)(CLIO_BASE + 0x84))
+#define ADBIO_ROM2_SELECT  0x04
 
 #define VCNT_MASK      0x000007FF
 #define OB_VIDEO_POLL_LIMIT 0x100000UL
@@ -400,7 +401,6 @@ int display_image(const void *image_,
                   const u8   *pattern_);
 
 /* minidipir.c */
-extern u32      g_component_load_addr;
 extern BootData g_bootdata;
 // ROM vector 0x20c: scalar result; info_ is untouched for supported tags.
 u32 ob_query_rom_sysinfo(u32 tag_, void *info_, u32 info_size_);

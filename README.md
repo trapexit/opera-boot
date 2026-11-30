@@ -64,8 +64,8 @@ not game release versions. Version/revision pairs are separate decimal bytes.
 Disc text is bounded to its 32-byte field, with trailing NUL padding removed.
 Embedded controls, non-ASCII bytes, quotes, and backslashes are printed as
 `\xHH` escapes. Addresses, IDs, flags, and permissions are hexadecimal;
-sector numbers and byte counts are decimal. Additional header metadata is
-reported as unavailable if the recorded kernel payload is too short.
+sector numbers and byte counts are decimal. A kernel without a complete
+3DO header is rejected before handoff.
 These diagnostics use the debug-output channel, not on-screen text.
 
 
